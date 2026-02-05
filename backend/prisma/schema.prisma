@@ -1,0 +1,441 @@
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [postgis(version: "3.3")]
+}
+
+// ============================================
+// USER MANAGEMENT
+// ============================================
+
+enum UserRole {
+  CLIENT
+  WORKER
+  ADMIN
+}
+
+enum UserStatus {
+  PENDING_VERIFICATION
+  ACTIVE
+  SUSPENDED
+  DEACTIVATED
+}
+
+enum WorkerAvailability {
+  AVAILABLE
+  BUSY
+  OFFLINE
+}
+
+model User {
+  id                String       @id @default(uuid())
+  email             String       @unique
+  passwordHash      String
+  role              UserRole
+  status            UserStatus   @default(PENDING_VERIFICATION)
+
+  // Profile
+  firstName         String
+  lastName          String
+  phone             String?      @unique
+  avatarUrl         String?
+
+  // OAuth
+  oauthProvider     String?
+  oauthId           String?
+
+  // Tokens
+  refreshTokens     RefreshToken[]
+
+  // Relationships
+  clientProfile     ClientProfile?
+  workerProfile     WorkerProfile?
+  sentMessages      Message[]      @relation("MessageSender")
+  jobsPosted        Job[]          @relation("JobClient")
+  jobsWorked        Job[]          @relation("JobWorker")
+  reviewsGiven      Review[]       @relation("ReviewReviewer")
+  reviewsReceived   Review[]       @relation("ReviewTarget")
+  notifications     Notification[]
+  transactions      Transaction[]
+
+  // Audit
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+  lastLoginAt       DateTime?
+  deletedAt         DateTime?    // Soft delete
+
+  @@index([email])
+  @@index([role, status])
+  @@map("users")
+}
+
+model RefreshToken {
+  id            String    @id @default(uuid())
+  token         String    @unique
+  userId        String
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt     DateTime
+  createdAt     DateTime  @default(now())
+  revokedAt     DateTime?
+
+  @@index([userId])
+  @@index([token])
+  @@map("refresh_tokens")
+}
+
+model ClientProfile {
+  id                String   @id @default(uuid())
+  userId            String   @unique
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  company           String?
+  industry          String?
+  verifiedAt        DateTime?
+
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@map("client_profiles")
+}
+
+model WorkerProfile {
+  id                String              @id @default(uuid())
+  userId            String              @unique
+  user              User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Geo-location (PostGIS)
+  currentLocation   Unsupported("geography(Point, 4326)")?
+  availability      WorkerAvailability  @default(OFFLINE)
+
+  // Profile
+  bio               String?
+  hourlyRate        Decimal             @db.Decimal(10, 2)
+  skills            String[]
+  experience        String?
+
+  // Verification
+  isVerified        Boolean             @default(false)
+  verifiedAt        DateTime?
+  backgroundCheckAt DateTime?
+
+  // Stats
+  completedJobs     Int                 @default(0)
+  averageRating     Decimal?            @db.Decimal(3, 2)
+
+  // Location tracking
+  locationHistory   LocationHistory[]
+
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  @@index([availability])
+  // PostGIS spatial index created via raw SQL migration
+  @@map("worker_profiles")
+}
+
+model LocationHistory {
+  id                String              @id @default(uuid())
+  workerId          String
+  worker            WorkerProfile       @relation(fields: [workerId], references: [id], onDelete: Cascade)
+
+  location          Unsupported("geography(Point, 4326)")
+  accuracy          Float?              // meters
+  timestamp         DateTime            @default(now())
+
+  @@index([workerId, timestamp])
+  @@map("location_history")
+}
+
+// ============================================
+// JOB MANAGEMENT
+// ============================================
+
+enum JobStatus {
+  DRAFT
+  PUBLISHED
+  BIDDING
+  ASSIGNED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  DISPUTED
+}
+
+enum JobCategory {
+  PLUMBING
+  ELECTRICAL
+  CLEANING
+  MOVING
+  DELIVERY
+  HANDYMAN
+  GARDENING
+  PAINTING
+  ASSEMBLY
+  OTHER
+}
+
+model Job {
+  id                String      @id @default(uuid())
+
+  // Client
+  clientId          String
+  client            User        @relation("JobClient", fields: [clientId], references: [id])
+
+  // Worker (assigned)
+  workerId          String?
+  worker            User?       @relation("JobWorker", fields: [workerId], references: [id])
+
+  // Job details
+  title             String
+  description       String
+  category          JobCategory
+  status            JobStatus   @default(DRAFT)
+
+  // Location (PostGIS)
+  location          Unsupported("geography(Point, 4326)")
+  address           String
+  addressDetails    String?
+
+  // Pricing
+  budget            Decimal     @db.Decimal(10, 2)
+  finalPrice        Decimal?    @db.Decimal(10, 2)
+
+  // Scheduling
+  scheduledStartAt  DateTime?
+  scheduledEndAt    DateTime?
+  actualStartAt     DateTime?
+  actualEndAt       DateTime?
+
+  // Relationships
+  bids              Bid[]
+  reviews           Review[]
+  jobAttachments    JobAttachment[]
+  chatRoom          ChatRoom?
+
+  // Audit
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+  publishedAt       DateTime?
+  completedAt       DateTime?
+  cancelledAt       DateTime?
+  deletedAt         DateTime?
+
+  @@index([clientId, status])
+  @@index([workerId, status])
+  @@index([status])
+  @@index([category, status])
+  // PostGIS spatial index created via raw SQL
+  @@map("jobs")
+}
+
+model Bid {
+  id                String      @id @default(uuid())
+
+  jobId             String
+  job               Job         @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  workerId          String
+
+  proposedPrice     Decimal     @db.Decimal(10, 2)
+  message           String?
+  estimatedDuration Int?        // minutes
+
+  status            String      @default("PENDING") // PENDING, ACCEPTED, REJECTED
+
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+  respondedAt       DateTime?
+
+  @@unique([jobId, workerId])
+  @@index([jobId, status])
+  @@index([workerId])
+  @@map("bids")
+}
+
+model JobAttachment {
+  id                String      @id @default(uuid())
+  jobId             String
+  job               Job         @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  fileUrl           String
+  fileName          String
+  fileType          String
+  fileSize          Int
+
+  uploadedAt        DateTime    @default(now())
+
+  @@index([jobId])
+  @@map("job_attachments")
+}
+
+// ============================================
+// COMMUNICATION
+// ============================================
+
+model ChatRoom {
+  id                String      @id @default(uuid())
+
+  jobId             String      @unique
+  job               Job         @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  messages          Message[]
+
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  @@map("chat_rooms")
+}
+
+model Message {
+  id                String      @id @default(uuid())
+
+  chatRoomId        String
+  chatRoom          ChatRoom    @relation(fields: [chatRoomId], references: [id], onDelete: Cascade)
+
+  senderId          String
+  sender            User        @relation("MessageSender", fields: [senderId], references: [id])
+
+  content           String?
+  messageType       String      @default("TEXT") // TEXT, IMAGE, FILE, SYSTEM
+
+  attachmentUrl     String?
+  attachmentName    String?
+
+  readAt            DateTime?
+
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+  deletedAt         DateTime?
+
+  @@index([chatRoomId, createdAt])
+  @@index([senderId])
+  @@map("messages")
+}
+
+// ============================================
+// PAYMENTS & TRANSACTIONS
+// ============================================
+
+enum TransactionType {
+  JOB_ESCROW
+  JOB_PAYMENT
+  JOB_REFUND
+  PLATFORM_FEE
+}
+
+enum TransactionStatus {
+  PENDING
+  HELD
+  COMPLETED
+  FAILED
+  REFUNDED
+}
+
+model Transaction {
+  id                String            @id @default(uuid())
+
+  userId            String
+  user              User              @relation(fields: [userId], references: [id])
+
+  type              TransactionType
+  status            TransactionStatus @default(PENDING)
+
+  amount            Decimal           @db.Decimal(10, 2)
+  currency          String            @default("USD")
+
+  // Mock payment gateway reference
+  paymentGatewayId  String?
+  paymentMethod     String?
+
+  // Metadata
+  jobId             String?
+  description       String?
+  metadata          Json?
+
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+  completedAt       DateTime?
+
+  @@index([userId, status])
+  @@index([status])
+  @@map("transactions")
+}
+
+// ============================================
+// REVIEWS & RATINGS
+// ============================================
+
+model Review {
+  id                String      @id @default(uuid())
+
+  jobId             String
+  job               Job         @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  reviewerId        String
+  reviewer          User        @relation("ReviewReviewer", fields: [reviewerId], references: [id])
+
+  targetId          String
+  target            User        @relation("ReviewTarget", fields: [targetId], references: [id])
+
+  rating            Int         // 1-5
+  comment           String?
+
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  @@unique([jobId, reviewerId])
+  @@index([targetId])
+  @@map("reviews")
+}
+
+// ============================================
+// NOTIFICATIONS
+// ============================================
+
+enum NotificationType {
+  JOB_POSTED
+  JOB_ASSIGNED
+  BID_RECEIVED
+  BID_ACCEPTED
+  JOB_STARTED
+  JOB_COMPLETED
+  PAYMENT_RECEIVED
+  MESSAGE_RECEIVED
+  REVIEW_RECEIVED
+  SYSTEM
+}
+
+enum NotificationChannel {
+  IN_APP
+  EMAIL
+  PUSH
+  SMS
+}
+
+model Notification {
+  id                String               @id @default(uuid())
+
+  userId            String
+  user              User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  type              NotificationType
+  channel           NotificationChannel
+
+  title             String
+  message           String
+  data              Json?
+
+  readAt            DateTime?
+  sentAt            DateTime?
+
+  createdAt         DateTime             @default(now())
+
+  @@index([userId, readAt])
+  @@index([userId, createdAt])
+  @@map("notifications")
+}
